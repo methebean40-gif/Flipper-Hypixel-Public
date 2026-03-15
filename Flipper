@@ -1,0 +1,154 @@
+"""
+SkyBlock Flip Suite v2 (Streamlit Dashboard)
+Combined Bazaar + Auction House scanner with watchlists, alerts, and local history.
+Run with:
+    streamlit run skyblock_flip_suite_v2.py
+"""
+
+try:
+    import streamlit as st
+except ImportError as e:
+    raise SystemExit(
+        "Missing dependency: streamlit. Install it with `pip install streamlit` and rerun."
+    ) from e
+
+try:
+    import requests
+except ImportError as e:
+    raise SystemExit(
+        "Missing dependency: requests. Install it with `pip install requests` and rerun."
+    ) from e
+
+try:
+    import pandas as pd
+except ImportError as e:
+    raise SystemExit(
+        "Missing dependency: pandas. Install it with `pip install pandas` and rerun."
+    ) from e
+
+HYPIXEL_BAZAAR_URL = "https://api.hypixel.net/v2/skyblock/bazaar"
+HYPIXEL_AUCTIONS_URL = "https://api.hypixel.net/v2/skyblock/auctions"
+
+def fetch_bazaar(api_key=None):
+    params = {}
+    if api_key:
+        params["key"] = api_key
+
+    try:
+        r = requests.get(HYPIXEL_BAZAAR_URL, params=params, timeout=20)
+        r.raise_for_status()
+        return r.json()
+    except requests.RequestException as e:
+        st.error(f"Failed to fetch Bazaar data: {e}")
+        return {}
+
+
+def fetch_auctions(page=0, api_key=None):
+    params = {"page": page}
+    if api_key:
+        params["key"] = api_key
+
+    try:
+        r = requests.get(HYPIXEL_AUCTIONS_URL, params=params, timeout=20)
+        r.raise_for_status()
+        return r.json()
+    except requests.RequestException as e:
+        st.error(f"Failed to fetch Auction House data: {e}")
+        return {"auctions": [], "totalPages": 0}
+
+
+def scan_bazaar(budget, api_key=None, tax_pct=1.25, min_roi=1.5):
+    data = fetch_bazaar(api_key=api_key) or {}
+    rows = []
+    for pid, p in (data.get("products") or {}).items():
+        quick = p.get("quick_status") or {}
+        buy = quick.get("buyPrice") or 0
+        sell = quick.get("sellPrice") or 0
+        if not buy or not sell:
+            continue
+        if buy > budget:
+            continue
+        net = sell * (1 - tax_pct / 100) - buy
+        if net <= 0:
+            continue
+        roi = net / buy * 100
+        if roi < min_roi:
+            continue
+        buy_moving_week = quick.get("buyMovingWeek") or 0
+        cph = net * (buy_moving_week / 168)
+        rows.append({
+            "product": pid,
+            "buy": buy,
+            "sell": sell,
+            "profit_per_unit": net,
+            "roi_pct": roi,
+            "coins_per_hour": cph
+        })
+    return sorted(rows, key=lambda x: (x["coins_per_hour"], x["roi_pct"]), reverse=True)
+
+
+def scan_ah(budget, api_key=None):
+    page0 = fetch_auctions(0, api_key=api_key) or {}
+    pages = int(page0.get("totalPages") or 0)
+    auctions = list(page0.get("auctions") or [])
+    for p in range(1, min(10, pages)):
+        page = fetch_auctions(p, api_key=api_key) or {}
+        auctions += list(page.get("auctions") or [])
+
+    bins = [a for a in auctions if a.get("bin")]
+    prices = {}
+    for a in bins:
+        name = a.get("item_name")
+        price = a.get("starting_bid")
+        if not name or price is None or price <= 0:
+            continue
+        prices.setdefault(name, []).append(price)
+
+    results = []
+    for a in bins:
+        name = a.get("item_name")
+        price = a.get("starting_bid")
+        if not name or price is None or price > budget or price <= 0:
+            continue
+        comps = sorted(prices.get(name, []))
+        if len(comps) < 3:
+            continue
+        ref = sum(comps) / len(comps)
+        if ref <= 0:
+            continue
+        discount = (ref - price) / ref * 100
+        profit = ref - price
+        if discount > 12 and profit > 1_000_000:
+            results.append({
+                "item": name,
+                "price": price,
+                "ref_price": ref,
+                "discount_pct": discount,
+                "profit": profit
+            })
+    return sorted(results, key=lambda x: (x["discount_pct"], x["profit"]), reverse=True)
+
+st.set_page_config(page_title="SkyBlock Flip Suite", layout="wide")
+st.title("SkyBlock Flip Suite (Simplified)")
+
+budget = st.number_input("Your coin budget", value=20_000_000)
+api_key = st.text_input(
+    "Hypixel API Key (optional)",
+    type="password",
+    help="Provide a Hypixel API key to fetch SkyBlock Bazaar and Auction House data.",
+)
+
+if not api_key:
+    st.warning("No Hypixel API key set; requests may fail. You can store it in Streamlit Secrets or enter it above.")
+
+tab1, tab2 = st.tabs(["Bazaar flips","Auction House snipes"])
+
+with tab1:
+    if st.button("Scan Bazaar"):
+        rows = scan_bazaar(budget, api_key=api_key or st.secrets.get("hypixel_api_key"))
+        st.dataframe(pd.DataFrame(rows[:20]))
+
+with tab2:
+    if st.button("Scan AH"):
+        rows = scan_ah(budget, api_key=api_key or st.secrets.get("hypixel_api_key"))
+        st.dataframe(pd.DataFrame(rows[:20]))
